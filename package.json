@@ -1,0 +1,28 @@
+{
+  "name": "yt-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "YT HUB — local video and audio downloads with yt-dlp",
+  "scripts": {
+    "vendor": "node scripts/vendor.mjs",
+    "dev": "npm run vendor && node scripts/serve.mjs",
+    "build": "npm run vendor && vite build",
+    "start": "NODE_ENV=production node scripts/serve.mjs",
+    "postinstall": "node scripts/vendor.mjs"
+  },
+  "dependencies": {
+    "@project516/yt-dlp-wasm": "0.9.1",
+    "express": "4.22.3",
+    "ipaddr.js": "1.9.1",
+    "lucide-react": "1.94.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "vite": "8.4.4"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}
