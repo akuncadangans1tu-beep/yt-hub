@@ -1,7 +1,9 @@
 import { defineConfig } from 'vite';
 
+const base = process.env.VITE_BASE_PATH || '/';
+
 export default defineConfig({
-  base: '/',
+  base: base.endsWith('/') ? base : `${base}/`,
   server: {
     // Arena proxies local previews through a generated HTTPS hostname.
     allowedHosts: true,

@@ -5,7 +5,7 @@ Website downloader video dan audio berbasis **[yt-dlp](https://github.com/yt-dlp
 - **Lokal · Python** — React memanggil API same-origin, Node menjalankan worker Python, dan yt-dlp menulis file ke folder `downloads/`.
 - **Browser · WebAssembly** — yt-dlp dijalankan oleh Pyodide di dalam module worker browser. Pyodide, wheel yt-dlp, dan FFmpeg core disajikan dari aset lokal project.
 
-Mode lokal menjadi default karena tidak bergantung pada JSPI atau CORS proxy. Mode WASM disiapkan sebagai engine browser/local-first.
+Mode lokal menjadi default untuk development karena tidak bergantung pada JSPI atau CORS proxy. Static build untuk GitHub Pages otomatis menggunakan mode WASM.
 
 ## Fitur
 
@@ -45,7 +45,24 @@ npm run build
 PORT=3000 npm start
 ```
 
-`npm start` menyajikan `dist/` dan API lokal pada port `3000`. Untuk hosting statis murni, deploy isi `dist/`; mode lokal membutuhkan server Node serta Python environment.
+`npm start` menyajikan `dist/` dan API lokal pada port `3000`. Mode lokal membutuhkan server Node serta Python environment.
+
+### GitHub Pages
+
+GitHub Pages hanya dapat menyajikan file statis. Workflow **`.github/workflows/pages.yml`** menyiapkan static build dengan mode WASM dan base path repository ini:
+
+```bash
+VITE_BASE_PATH=/yt-hub/ VITE_STATIC_MODE=true npm run build
+```
+
+Untuk deploy:
+
+1. Pastikan workflow ada di branch `main`.
+2. Buka **Settings → Pages → Build and deployment → Source → GitHub Actions**.
+3. Push ke `main` atau jalankan workflow secara manual melalui **Actions → Deploy YT HUB to GitHub Pages**.
+4. Buka URL Pages repository, biasanya `https://<username>.github.io/yt-hub/`.
+
+`VITE_BASE_PATH` harus disesuaikan jika repository diganti nama atau menggunakan custom domain/root path. Static build tidak memanggil API Python dan tidak menggunakan `/relay`; gunakan proxy HTTPS milik Anda melalui pengaturan UI, atau build dengan `VITE_CORS_PROXY=https://proxy.milikmu.com` jika Anda ingin proxy default. Browser tetap memerlukan JSPI, dan beberapa situs tetap memerlukan CORS proxy.
 
 ## Arsitektur
 
@@ -111,18 +128,20 @@ Folder `public/runtime/`, `dist/`, `node_modules/`, `.venv/`, dan `downloads/` d
 ## Struktur project
 
 ```text
-backend/worker.py       Worker yt-dlp dan event JSON
-server/index.mjs        API, relay, static server, dan Vite middleware
-server/network.mjs      Validasi target dan proteksi alamat privat
-src/App.jsx             Alur downloader dan pengaturan
-src/lib/wasm.js         Sesi Pyodide/WASM
-scripts/vendor.mjs      Penyalin aset runtime
+.github/workflows/pages.yml  Deployment GitHub Pages
+backend/worker.py            Worker yt-dlp dan event JSON
+server/index.mjs             API, relay, static server, dan Vite middleware
+server/network.mjs           Validasi target dan proteksi alamat privat
+src/App.jsx                  Alur downloader dan pengaturan
+src/lib/wasm.js              Sesi Pyodide/WASM
+scripts/vendor.mjs           Penyalin aset runtime
 ```
 
 ## Verifikasi
 
 ```bash
 npm run build
+VITE_BASE_PATH=/yt-hub/ VITE_STATIC_MODE=true npm run build
 npm audit
 .venv/bin/python -m py_compile backend/worker.py
 ```

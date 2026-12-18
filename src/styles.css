@@ -270,6 +270,8 @@ button { color: inherit; }
 .local-settings-note strong { display: block; font-size: 11px; }
 .local-settings-note p { margin: 6px 0 0; color: #7f8d9b; font-size: 10px; line-height: 1.6; }
 .local-settings-note code { color: #c1d4a9; font-size: 9px; }
+.static-mode-note { color: var(--purple); border-color: #3b3650; background: #211d31; }
+.static-mode-note p { color: #a99ac8; }
 .runtime-facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 18px; }
 .runtime-facts > div { padding: 10px; border: 1px solid #29333e; border-radius: 8px; background: #11161d; }
 .runtime-facts span { display: block; color: #6f7d8d; font-size: 9px; }

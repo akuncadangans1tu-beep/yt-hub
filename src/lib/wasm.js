@@ -5,7 +5,9 @@ export function hasJspi() {
 }
 
 function runtimeUrl(pathname) {
-  return new URL(pathname, window.location.origin).href;
+  const base = import.meta.env.BASE_URL || '/';
+  const prefix = base.endsWith('/') ? base : `${base}/`;
+  return new URL(`${prefix}${pathname.replace(/^\/+/, '')}`, window.location.origin).href;
 }
 
 export function closeWasmSession() {
