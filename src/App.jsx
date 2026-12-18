@@ -37,7 +37,13 @@ import { closeWasmSession, getWasmSession, hasJspi } from './lib/wasm.js';
 
 const SETTINGS_KEY = 'yt-hub-settings-v1';
 const HISTORY_KEY = 'yt-hub-history-v1';
-const DEFAULT_SETTINGS = { mode: 'local', proxyUrl: '/relay', proxyKey: '' };
+const STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true';
+const DEFAULT_PROXY_URL = import.meta.env.VITE_CORS_PROXY || (STATIC_MODE ? '' : '/relay');
+const DEFAULT_SETTINGS = {
+  mode: STATIC_MODE ? 'wasm' : 'local',
+  proxyUrl: DEFAULT_PROXY_URL,
+  proxyKey: '',
+};
 
 function readStorage(key, fallback) {
   try {
@@ -49,7 +55,13 @@ function readStorage(key, fallback) {
 }
 
 function loadSettings() {
-  return { ...DEFAULT_SETTINGS, ...readStorage(SETTINGS_KEY, {}) };
+  const stored = readStorage(SETTINGS_KEY, {});
+  if (!STATIC_MODE) return { ...DEFAULT_SETTINGS, ...stored };
+  const hasStoredProxy = Object.prototype.hasOwnProperty.call(stored, 'proxyUrl');
+  const proxyUrl = hasStoredProxy
+    ? (stored.proxyUrl === '/relay' ? DEFAULT_SETTINGS.proxyUrl : stored.proxyUrl)
+    : DEFAULT_SETTINGS.proxyUrl;
+  return { ...DEFAULT_SETTINGS, ...stored, mode: 'wasm', proxyUrl };
 }
 
 function loadHistory() {
@@ -66,7 +78,10 @@ function parseHttpUrl(value) {
 
 function validateProxy(value) {
   if (!value) return '';
-  if (value.startsWith('/') && !value.startsWith('//')) return '';
+  if (STATIC_MODE && value === '/relay') return 'Di GitHub Pages, /relay tidak tersedia. Gunakan proxy HTTPS atau kosongkan.';
+  if (value.startsWith('/') && !value.startsWith('//')) {
+    return STATIC_MODE ? 'Di GitHub Pages, gunakan URL proxy HTTPS atau kosongkan.' : '';
+  }
   try {
     const url = new URL(value);
     if (url.protocol === 'https:') return '';
@@ -165,6 +180,10 @@ function App() {
   }
 
   useEffect(() => {
+    if (STATIC_MODE) {
+      setHealth({ loading: false, ok: false, static: true });
+      return undefined;
+    }
     let cancelled = false;
     fetch('/api/health')
       .then((response) => response.json())
@@ -214,7 +233,12 @@ function App() {
     event.preventDefault();
     const nextProxyProblem = settingsDraft.mode === 'wasm' ? validateProxy(settingsDraft.proxyUrl.trim()) : '';
     if (nextProxyProblem) return;
-    const next = { ...settingsDraft, proxyUrl: settingsDraft.proxyUrl.trim() };
+    const proxyUrl = settingsDraft.proxyUrl.trim();
+    const next = {
+      ...settingsDraft,
+      mode: STATIC_MODE ? 'wasm' : settingsDraft.mode,
+      proxyUrl: STATIC_MODE && proxyUrl === '/relay' ? '' : proxyUrl,
+    };
     closeWasmSession();
     setSettings(next);
     setInfo(null);
@@ -601,7 +625,7 @@ function App() {
                         <button className="primary-button fetch-button" type="submit" disabled={busy || !url.trim()}>{busy && operation === 'info' ? <LoaderCircle className="spin" size={18} /> : <ArrowRight size={18} />}<span>{busy && operation === 'info' ? 'Memproses…' : 'Ambil info'}</span></button>
                       </div>
                     </form>
-                    <div className="input-help"><span><Lock size={13} /> Tautan hanya digunakan untuk ekstraksi</span><span className="help-hint">YouTube · TikTok · Instagram · lainnya</span></div>
+                    <div className="input-help"><span><Lock size={13} /> Tautan hanya digunakan untuk ekstraksi</span><span className="help-hint">{STATIC_MODE ? 'Static mode · CORS proxy mungkin diperlukan' : 'YouTube · TikTok · Instagram · lainnya'}</span></div>
                   </section>
 
                   {error && <div className="message-card error-card" role="alert"><div className="message-icon"><AlertCircle size={21} /></div><div><strong>{error.title}</strong><p>{error.message}</p>{logs.length > 0 && <button className="text-button" onClick={showLogs}>Lihat log di bawah</button>}</div><button className="icon-button" onClick={() => setError(null)} aria-label="Tutup error"><X size={17} /></button></div>}
@@ -656,12 +680,13 @@ function App() {
           <section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
             <div className="modal-heading"><div><p className="eyebrow">WORKSPACE PREFERENCES</p><h2 id="settings-title">Pengaturan engine</h2></div><button className="icon-button" onClick={() => setSettingsOpen(false)} aria-label="Tutup pengaturan"><X size={20} /></button></div>
             <form onSubmit={saveSettings}>
-              <p className="modal-intro">Pilih bagaimana yt-dlp dijalankan. Kedua mode memakai engine yang sama.</p>
+              <p className="modal-intro">{STATIC_MODE ? 'GitHub Pages menggunakan engine browser. Python backend tidak tersedia pada hosting statis.' : 'Pilih bagaimana yt-dlp dijalankan. Kedua mode memakai engine yang sama.'}</p>
               <div className="mode-options">
-                <label className={settingsDraft.mode === 'local' ? 'mode-option selected' : 'mode-option'}><input type="radio" name="engine-mode" value="local" checked={settingsDraft.mode === 'local'} onChange={() => setSettingsDraft({ ...settingsDraft, mode: 'local' })} /><span className="mode-icon"><HardDrive size={20} /></span><span><strong>Lokal · Python</strong><small>Paling andal untuk workspace lokal. Memerlukan Python environment.</small></span><span className="radio-indicator" /></label>
+                {!STATIC_MODE && <label className={settingsDraft.mode === 'local' ? 'mode-option selected' : 'mode-option'}><input type="radio" name="engine-mode" value="local" checked={settingsDraft.mode === 'local'} onChange={() => setSettingsDraft({ ...settingsDraft, mode: 'local' })} /><span className="mode-icon"><HardDrive size={20} /></span><span><strong>Lokal · Python</strong><small>Paling andal untuk workspace lokal. Memerlukan Python environment.</small></span><span className="radio-indicator" /></label>}
                 <label className={settingsDraft.mode === 'wasm' ? 'mode-option selected' : 'mode-option'}><input type="radio" name="engine-mode" value="wasm" checked={settingsDraft.mode === 'wasm'} onChange={() => setSettingsDraft({ ...settingsDraft, mode: 'wasm' })} /><span className="mode-icon"><Zap size={20} /></span><span><strong>Browser · WebAssembly</strong><small>Pyodide + yt-dlp di browser. Memerlukan browser dengan JSPI.</small></span><span className="radio-indicator" /></label>
               </div>
-              {settingsDraft.mode === 'wasm' ? <div className="proxy-settings"><div className="field-heading"><div><label htmlFor="proxy-url">CORS proxy <span>default: /relay</span></label><p>Diperlukan untuk beberapa situs yang memblokir request lintas-origin.</p></div><Globe size={18} /></div><input id="proxy-url" type="text" value={settingsDraft.proxyUrl} onChange={(event) => setSettingsDraft({ ...settingsDraft, proxyUrl: event.target.value })} placeholder="/relay atau https://proxy.milikmu.com" aria-invalid={Boolean(proxyProblem)} />{proxyProblem && <p className="field-error">{proxyProblem}</p>}<label htmlFor="proxy-key">Proxy access key <span>opsional</span></label><div className="password-field"><input id="proxy-key" type={showProxyKey ? 'text' : 'password'} value={settingsDraft.proxyKey} onChange={(event) => setSettingsDraft({ ...settingsDraft, proxyKey: event.target.value })} placeholder="Hanya jika proxy memerlukannya" /><button type="button" onClick={() => setShowProxyKey(!showProxyKey)}>{showProxyKey ? 'Sembunyikan' : 'Tampilkan'}</button></div><p className="field-note"><ShieldCheck size={14} /> Untuk <code>/relay</code>, key dikirim ke server workspace lokal. Gunakan proxy milikmu sendiri dan jangan bagikan key.</p></div> : <div className="local-settings-note"><CheckCircle2 size={18} /><div><strong>Python environment lokal</strong><p>Pastikan dependencies sudah diinstall dengan <code>pip install -r requirements.txt</code>.</p></div></div>}
+              {STATIC_MODE && <div className="local-settings-note static-mode-note"><Zap size={18} /><div><strong>GitHub Pages · static mode</strong><p>Hanya engine WebAssembly yang tersedia. Gunakan browser dengan JSPI dan atur proxy jika situs tujuan memerlukannya.</p></div></div>}
+              {settingsDraft.mode === 'wasm' ? <div className="proxy-settings"><div className="field-heading"><div><label htmlFor="proxy-url">CORS proxy <span>{STATIC_MODE ? 'opsional' : 'default: /relay'}</span></label><p>Diperlukan untuk beberapa situs yang memblokir request lintas-origin.</p></div><Globe size={18} /></div><input id="proxy-url" type="text" value={settingsDraft.proxyUrl} onChange={(event) => setSettingsDraft({ ...settingsDraft, proxyUrl: event.target.value })} placeholder={STATIC_MODE ? 'https://proxy.milikmu.com' : '/relay atau https://proxy.milikmu.com'} aria-invalid={Boolean(proxyProblem)} />{proxyProblem && <p className="field-error">{proxyProblem}</p>}<label htmlFor="proxy-key">Proxy access key <span>opsional</span></label><div className="password-field"><input id="proxy-key" type={showProxyKey ? 'text' : 'password'} value={settingsDraft.proxyKey} onChange={(event) => setSettingsDraft({ ...settingsDraft, proxyKey: event.target.value })} placeholder="Hanya jika proxy memerlukannya" /><button type="button" onClick={() => setShowProxyKey(!showProxyKey)}>{showProxyKey ? 'Sembunyikan' : 'Tampilkan'}</button></div><p className="field-note"><ShieldCheck size={14} />{STATIC_MODE ? 'Di GitHub Pages, /relay tidak tersedia. Gunakan proxy HTTPS milikmu atau kosongkan untuk koneksi langsung.' : 'Untuk /relay, key dikirim ke server workspace lokal. Gunakan proxy milikmu sendiri dan jangan bagikan key.'}</p></div> : <div className="local-settings-note"><CheckCircle2 size={18} /><div><strong>Python environment lokal</strong><p>Pastikan dependencies sudah diinstall dengan <code>pip install -r requirements.txt</code>.</p></div></div>}
               <div className="runtime-facts"><div><span>Runtime</span><strong>{settingsDraft.mode === 'wasm' ? 'Pyodide / WASM' : 'CPython'}</strong></div><div><span>JSPI</span><strong>{jspiReady ? 'Tersedia' : 'Tidak tersedia'}</strong></div><div><span>Penyimpanan</span><strong>Perangkatmu</strong></div></div>
               <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setSettingsOpen(false)}>Batal</button><button type="submit" className="primary-button" disabled={Boolean(proxyProblem)}>Simpan pengaturan <Check size={16} /></button></div>
             </form>
