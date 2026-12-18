@@ -3,7 +3,7 @@
 Website downloader video dan audio berbasis **[yt-dlp](https://github.com/yt-dlp/yt-dlp)**, dengan dua engine:
 
 - **Lokal · Python** — React memanggil API same-origin, Node menjalankan worker Python, dan yt-dlp menulis file ke folder `downloads/`.
-- **Browser · WebAssembly** — yt-dlp dijalankan oleh Pyodide di dalam module worker browser. Pyodide, wheel yt-dlp, dan FFmpeg core disajikan dari aset lokal project.
+- **Browser · WebAssembly** — yt-dlp dijalankan oleh Pyodide di dalam module worker browser. Wheel yt-dlp dan FFmpeg core disajikan dari aset lokal project; core dan package native Pyodide dimuat dari CDN resmi upstream.
 
 Mode lokal menjadi default untuk development karena tidak bergantung pada JSPI atau CORS proxy. Static build untuk GitHub Pages otomatis menggunakan mode WASM.
 
@@ -21,7 +21,7 @@ Mode lokal menjadi default untuk development karena tidak bergantung pada JSPI a
 
 - Node.js **22.12+** untuk server dan build project ini.
 - Python **3.11+** untuk mode lokal.
-- Browser dengan JSPI hanya diperlukan untuk mode WASM. Package `yt-dlp-wasm` merekomendasikan Chrome 137+, Firefox 153+, atau Safari 27+.
+- Browser dengan JSPI dan akses internet ke CDN resmi Pyodide serta PyPI diperlukan untuk mode WASM. Package `yt-dlp-wasm` merekomendasikan Chrome 137+, Firefox 153+, atau Safari 27+. Gunakan mode Lokal · Python jika CDN tidak dapat diakses.
 
 > Package `@project516/yt-dlp-wasm` mencantumkan Node 25+ untuk API Node/CLI-nya. Browser mode tetap dapat di-build dan disajikan dari Node 22.12+; gunakan Node 25+ jika Anda juga memakai API Node package tersebut.
 
@@ -34,7 +34,7 @@ npm install
 npm run dev
 ```
 
-Buka `http://localhost:5173`. Script dev otomatis menyalin runtime WASM ke `public/runtime/` sebelum Vite dimulai. Launcher `scripts/serve.mjs` memakai system CA Node ketika flag `--use-system-ca` didukung, tanpa menonaktifkan verifikasi TLS.
+Buka `http://localhost:5173`. Script dev otomatis menyalin wheel yt-dlp dan FFmpeg core ke `public/runtime/` sebelum Vite dimulai. Core/package Pyodide default-nya diambil dari CDN resmi upstream. Launcher `scripts/serve.mjs` memakai system CA Node ketika flag `--use-system-ca` didukung, tanpa menonaktifkan verifikasi TLS.
 
 Jika npm Anda memakai `engine-strict=true`, gunakan Node 25+ atau `npm install --engine-strict=false` untuk browser mode.
 
@@ -62,7 +62,7 @@ Untuk deploy:
 3. Push ke `main` atau jalankan workflow secara manual melalui **Actions → Deploy YT HUB to GitHub Pages**.
 4. Buka URL Pages repository, biasanya `https://<username>.github.io/yt-hub/`.
 
-`VITE_BASE_PATH` harus disesuaikan jika repository diganti nama atau menggunakan custom domain/root path. Static build tidak memanggil API Python dan tidak menggunakan `/relay`; gunakan proxy HTTPS milik Anda melalui pengaturan UI, atau build dengan `VITE_CORS_PROXY=https://proxy.milikmu.com` jika Anda ingin proxy default. Browser tetap memerlukan JSPI, dan beberapa situs tetap memerlukan CORS proxy.
+`VITE_BASE_PATH` harus disesuaikan jika repository diganti nama atau menggunakan custom domain/root path. Static build tidak memanggil API Python dan tidak menggunakan `/relay`; gunakan proxy HTTPS milik Anda melalui pengaturan UI, atau build dengan `VITE_CORS_PROXY=https://proxy.milikmu.com` jika Anda ingin proxy default. Browser tetap memerlukan JSPI, akses ke CDN Pyodide/PyPI, dan beberapa situs tetap memerlukan CORS proxy.
 
 ## Arsitektur
 
@@ -77,6 +77,7 @@ React UI
   └─ Mode WASM
        └─ module worker
             └─ Pyodide / WebAssembly
+                 ├─ core + package native (CDN resmi upstream)
                  ├─ yt-dlp wheel + FFmpeg core (aset lokal)
                  └─ opsional: /relay → Node fetch (target divalidasi)
 ```
@@ -102,7 +103,16 @@ Setiap job memakai UUID dan folder output terpisah. Path file divalidasi agar ti
 
 **Penting:** browser tidak dapat membaca response lintas-origin dari sebagian besar situs. Mode WASM tanpa proxy mungkin gagal pada situs tertentu. Project ini tidak memakai proxy pihak ketiga atau key bersama. Untuk hosting statis murni, `/relay` tidak tersedia; gunakan proxy yang Anda kelola dan percayai. Operator proxy dapat melihat traffic yang dilewatkan.
 
-Pada first load, micropip dapat mengambil dependensi Python yang dipin package dari PyPI. Aset Pyodide, wheel yt-dlp, dan FFmpeg core sudah disajikan secara lokal. File browser download ditahan di memori tab hingga disimpan; video besar dapat melebihi memori perangkat.
+Pada first load, core dan package native Pyodide diambil dari CDN resmi upstream, sedangkan micropip dapat mengambil dependensi Python yang dipin package dari PyPI. Wheel yt-dlp dan FFmpeg core tetap disajikan secara lokal. Jika CDN atau PyPI tidak dapat diakses, gunakan **Lokal · Python**; jangan menganggap npm `pyodide` saja sebagai distribusi self-hosted yang lengkap.
+
+Alur WASM menerapkan perlindungan memori berikut:
+
+- Hanya satu file media final yang dipertahankan oleh UI; file stream antara tidak dibuatkan object URL terpisah.
+- Pada browser secure context yang mendukung **File System Access API**, tombol **Simpan file** menulis buffer ke lokasi pilihan pengguna dalam potongan 4 MB, tanpa membuat Blob berukuran penuh. Browser lain memakai object URL sebagai fallback; jika picker diblokir oleh embedded preview, object URL dibuat hanya saat fallback diperlukan.
+- Sesi Pyodide/FFmpeg worker dilepaskan setelah setiap ekspor, termasuk saat error atau pembatalan, agar memori tidak menumpuk antar-unduhan.
+- Batas keamanan progres WASM adalah **256 MB**. Perkiraan ukuran dari metadata juga diperiksa sebelum unduhan. Di development, file besar atau kelebihan batas dapat dialihkan otomatis ke **Lokal · Python** bila API lokal sehat. GitHub Pages tidak memiliki API Python; pilih kualitas lebih kecil atau jalankan versi server lokal untuk fallback tersebut.
+
+Batas ini adalah proteksi, bukan jaminan bahwa setiap file di bawahnya muat di semua perangkat. Ekspor WASM/JSPI tetap perlu diuji pada browser target dan koneksi sumber media yang sebenarnya.
 
 ## Setup manual runtime WASM
 
@@ -112,11 +122,18 @@ npm run vendor
 
 Script ini menyalin:
 
-- `node_modules/pyodide` → `public/runtime/pyodide/`
 - wheel yt-dlp → `public/runtime/yt-dlp/`
 - FFmpeg core → `public/runtime/ffmpeg/`
 
-Folder `public/runtime/`, `dist/`, `node_modules/`, `.venv/`, dan `downloads/` diabaikan Git.
+Secara default, core dan package Pyodide dimuat dari CDN resmi. Untuk self-hosting, sediakan distribusi Pyodide **lengkap** versi `314.0.8` (termasuk `micropip`, `pycryptodome`, `brotli`, dan `certifi`) di `public/runtime/pyodide/`, lalu build dengan:
+
+```bash
+VITE_PYODIDE_INDEX_URL=/yt-hub/runtime/pyodide/ VITE_BASE_PATH=/yt-hub/ VITE_STATIC_MODE=true npm run build
+```
+
+Override juga dapat berupa path same-origin seperti `/runtime/pyodide/` (atau `/yt-hub/runtime/pyodide/` untuk base path Pages). Saat build, override yang memakai `localhost`, `127.0.0.1`, `::1`, atau `0.0.0.0` dikompilasi menjadi path same-origin sesuai `VITE_BASE_PATH`, sehingga preview tidak perlu mengakses loopback perangkat builder. URL CDN eksternal tetap dipertahankan.
+
+Jangan hanya menyalin isi npm package `pyodide`: package tersebut tidak memuat wheel package native. Folder `public/runtime/`, `dist/`, `node_modules/`, `.venv/`, dan `downloads/` diabaikan Git.
 
 ## Keamanan dan penggunaan
 
@@ -134,6 +151,7 @@ server/index.mjs             API, relay, static server, dan Vite middleware
 server/network.mjs           Validasi target dan proteksi alamat privat
 src/App.jsx                  Alur downloader dan pengaturan
 src/lib/wasm.js              Sesi Pyodide/WASM
+src/lib/save.js              Penyimpanan bertahap ke File System Access API
 scripts/vendor.mjs           Penyalin aset runtime
 ```
 

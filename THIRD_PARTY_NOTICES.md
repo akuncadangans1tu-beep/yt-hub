@@ -11,7 +11,7 @@
 - Package: `@project516/yt-dlp-wasm`
 - Source: https://github.com/Project516/yt-dlp-wasm
 - Package license declared by the npm package: `AGPL-3.0-or-later AND Unlicense`.
-- Pyodide: https://pyodide.org/
+- Pyodide: https://pyodide.org/ — versi `314.0.8`; secara default core/package dimuat dari CDN resmi `https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`.
 - FFmpeg WASM core: `@project516/ffmpeg-wasm-core-jspi`
 
 ## IP address validation
