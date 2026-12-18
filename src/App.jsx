@@ -33,6 +33,7 @@ import {
   localFileUrl,
   qualityOptions,
 } from './lib/media.js';
+import { canSaveDirectly, saveBytesToDisk } from './lib/save.js';
 import { closeWasmSession, getWasmSession, hasJspi } from './lib/wasm.js';
 
 const SETTINGS_KEY = 'yt-hub-settings-v1';
@@ -99,6 +100,42 @@ function wasmFormat(kind, quality) {
   return 'best[ext=mp4]/best';
 }
 
+// Leave headroom for Pyodide, FFmpeg, and the browser's own copies. This is a
+// safety limit, not a claim that every file below it is guaranteed to fit.
+const WASM_MEMORY_LIMIT = 256 * 1024 * 1024;
+
+function estimateWasmSize(info, kind, quality) {
+  const formats = Array.isArray(info?.formats) ? info.formats : [];
+  const sizeOf = (format) => {
+    const value = Number(format.filesize || format.filesize_approx);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  };
+  const hasVideo = (format) => Boolean(format.vcodec && format.vcodec !== 'none');
+  const hasAudio = (format) => Boolean(format.acodec && format.acodec !== 'none');
+  let candidates = formats.filter((format) => kind === 'audio'
+    ? hasAudio(format) && !hasVideo(format)
+    : hasVideo(format) && hasAudio(format));
+  // The audio selector's final /best fallback can include a video+audio format.
+  // Include those only when no audio-only candidate is available.
+  if (kind === 'audio' && !candidates.length) candidates = formats.filter(hasAudio);
+  if (!candidates.length) return null;
+
+  if (kind === 'video' && /^\d+$/.test(String(quality))) {
+    const maxHeight = Number(quality);
+    const withinQuality = candidates.filter((format) => !format.height || Number(format.height) <= maxHeight);
+    if (withinQuality.length) candidates = withinQuality;
+  }
+
+  // The current selectors prefer MP4 video and M4A audio when available.
+  const preferredExtension = kind === 'video' ? 'mp4' : 'm4a';
+  const preferred = candidates.filter((format) => format.ext === preferredExtension);
+  if (preferred.length) candidates = preferred;
+  const sizes = candidates.map(sizeOf).filter((size) => size !== null);
+  // Use the largest matching estimate as a conservative guard. Unknown sizes
+  // are left to the progress/error handling rather than blocked arbitrarily.
+  return sizes.length ? Math.max(...sizes) : null;
+}
+
 const stageCopy = {
   runtime: { title: 'Menyiapkan engine', detail: 'Memuat Python dan yt-dlp ke WebAssembly…' },
   info: { title: 'Membaca informasi video', detail: 'Mengambil metadata dan daftar format yang tersedia…' },
@@ -127,6 +164,7 @@ function App() {
   const [quality, setQuality] = useState('best');
   const [audioFormat, setAudioFormat] = useState('m4a');
   const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [operation, setOperation] = useState(null);
   const [stage, setStage] = useState('idle');
   const [progress, setProgress] = useState({ downloadedBytes: 0, totalBytes: null, speed: null, eta: null });
@@ -142,6 +180,7 @@ function App() {
   const abortRef = useRef(null);
   const jobRef = useRef(null);
   const rawInfoRef = useRef(null);
+  const wasmFileRef = useRef(null);
   const objectUrlsRef = useRef([]);
   const toastTimerRef = useRef(null);
 
@@ -172,6 +211,8 @@ function App() {
 
   function resetOutput() {
     revokeObjectUrls();
+    wasmFileRef.current = null;
+    setSaving(false);
     setResult(null);
     setError(null);
     setProgress({ downloadedBytes: 0, totalBytes: null, speed: null, eta: null });
@@ -204,6 +245,7 @@ function App() {
     runRef.current += 1;
     abortRef.current?.abort();
     closeWasmSession();
+    wasmFileRef.current = null;
     revokeObjectUrls();
     window.clearTimeout(toastTimerRef.current);
   }, []);
@@ -249,7 +291,7 @@ function App() {
 
   async function fetchInfo(event) {
     event?.preventDefault();
-    if (busy) return;
+    if (busy || saving) return;
     let parsed;
     try {
       parsed = parseHttpUrl(url);
@@ -395,48 +437,163 @@ function App() {
       proxyKey: settings.proxyKey,
       onLog: addLog,
     });
-    if (run !== runRef.current) return;
-    setStage('download');
-    const options = {
-      noplaylist: true,
-      outtmpl: '%(title).120B.%(ext)s',
-      format: wasmFormat(kind, quality),
-      ...(kind === 'video' ? { merge_output_format: 'mp4' } : {}),
-      ...(kind === 'audio' ? {
-        postprocessors: [{
-          key: 'FFmpegExtractAudio',
-          preferredcodec: audioFormat,
-          preferredquality: '192',
-        }],
-      } : {}),
-    };
-    const files = await session.download(rawInfoRef.current || parsedUrl.href, options, {
-      onProgress: (event) => updateProgress(event, run),
-    });
-    if (run !== runRef.current) return;
-    if (!files?.length) throw new Error('yt-dlp tidak menghasilkan file.');
-    revokeObjectUrls();
-    const objectFiles = files.map((file) => {
-      const objectUrl = URL.createObjectURL(new Blob([file.data], { type: file.mimeType }));
-      objectUrlsRef.current.push(objectUrl);
-      return { ...file, url: objectUrl, size: file.data.byteLength, primary: false };
-    });
-    objectFiles[0].primary = true;
-    setResult({ files: objectFiles, mode: 'wasm' });
-    setStage('done');
-    addHistoryItem({
-      id: `${Date.now()}`,
-      title: info.title,
-      url: info.webpage_url || parsedUrl.href,
-      kind,
-      size: objectFiles[0].size,
-      date: new Date().toISOString(),
-      mode: 'wasm',
-    });
+    try {
+      if (run !== runRef.current) return;
+      setStage('download');
+      const options = {
+        noplaylist: true,
+        outtmpl: '%(title).120B.%(ext)s',
+        format: wasmFormat(kind, quality),
+        ...(kind === 'video' ? { merge_output_format: 'mp4' } : {}),
+        ...(kind === 'audio' ? {
+          postprocessors: [{
+            key: 'FFmpegExtractAudio',
+            preferredcodec: audioFormat,
+            preferredquality: '192',
+          }],
+        } : {}),
+      };
+      const downloadedByFile = new Map();
+      let memoryLimitExceeded = false;
+      let files;
+      try {
+        files = await session.download(rawInfoRef.current || parsedUrl.href, options, {
+          onProgress: (event) => {
+            updateProgress(event, run);
+            if (event.type !== 'download') return;
+            const downloaded = Number(event.downloadedBytes);
+            const total = Number(event.totalBytes);
+            if (Number.isFinite(downloaded) && downloaded > 0) {
+              const key = event.filename || 'unknown';
+              downloadedByFile.set(key, Math.max(downloadedByFile.get(key) || 0, downloaded));
+            }
+            const downloadedTotal = [...downloadedByFile.values()].reduce((sum, value) => sum + value, 0);
+            if (!memoryLimitExceeded && (downloadedTotal > WASM_MEMORY_LIMIT
+              || (Number.isFinite(total) && total > WASM_MEMORY_LIMIT))) {
+              memoryLimitExceeded = true;
+              // A progress callback cannot cancel Python directly. Terminating
+              // its worker rejects the pending request before the tab runs out
+              // of memory; downloadMedia can then offer the local fallback.
+              closeWasmSession(session);
+            }
+          },
+        });
+      } catch (error) {
+        if (!memoryLimitExceeded) throw error;
+        const limitError = new Error(`Unduhan melebihi batas aman WebAssembly (${formatBytes(WASM_MEMORY_LIMIT)}). Pilih kualitas lebih rendah atau gunakan Lokal Python.`);
+        limitError.code = 'WASM_MEMORY_LIMIT';
+        throw limitError;
+      }
+      if (run !== runRef.current) return;
+      if (!files?.length) throw new Error('yt-dlp tidak menghasilkan file.');
+
+      // The WASM package returns every output as a Uint8Array. Keep only the
+      // final media file; intermediate streams and a full-size Blob can otherwise
+      // multiply the tab's memory usage.
+      const primaryFile = (kind === 'audio'
+        ? files.find((file) => file.name.toLowerCase().endsWith(`.${audioFormat}`))
+        : null) || files.reduce((largest, file) =>
+        (file.data?.byteLength || 0) > (largest.data?.byteLength || 0) ? file : largest, files[0]);
+      const data = primaryFile?.data;
+      if (!(data instanceof Uint8Array) || data.byteLength === 0) {
+        throw new Error('File hasil unduhan kosong atau tidak valid.');
+      }
+      const name = primaryFile.name;
+      const mimeType = primaryFile.mimeType || 'application/octet-stream';
+      const size = data.byteLength;
+      const directSave = canSaveDirectly();
+      files = null;
+      primaryFile.data = null;
+
+      revokeObjectUrls();
+      wasmFileRef.current = null;
+      let objectUrl;
+      if (directSave) {
+        // Keep the buffer only until the user chooses a destination. The save
+        // helper writes it in chunks instead of allocating another full Blob.
+        wasmFileRef.current = { data, name, mimeType };
+      } else {
+        objectUrl = URL.createObjectURL(new Blob([data], { type: mimeType }));
+        objectUrlsRef.current.push(objectUrl);
+      }
+      const resultFile = {
+        name,
+        mimeType,
+        size,
+        primary: true,
+        directSave,
+        ...(objectUrl ? { url: objectUrl } : {}),
+      };
+      setResult({ files: [resultFile], mode: 'wasm' });
+      setStage('done');
+      addHistoryItem({
+        id: `${Date.now()}`,
+        title: info.title,
+        url: info.webpage_url || parsedUrl.href,
+        kind,
+        size,
+        date: new Date().toISOString(),
+        mode: 'wasm',
+      });
+    } finally {
+      // Pyodide and the shared FFmpeg core can retain hundreds of MB. Releasing
+      // the worker after each export prevents memory accumulating across jobs.
+      closeWasmSession(session);
+    }
+  }
+
+  async function saveWasmFile() {
+    const pending = wasmFileRef.current;
+    const file = primaryFile;
+    if (!pending || !file?.directSave || file.saved || saving) return;
+    setSaving(true);
+    try {
+      await saveBytesToDisk(pending.data, file.name);
+      if (wasmFileRef.current !== pending) return;
+      wasmFileRef.current = null;
+      setResult((current) => current ? {
+        ...current,
+        files: current.files.map((item) => item.primary && item.name === file.name
+          ? { ...item, saved: true }
+          : item),
+      } : current);
+      notify('File berhasil disimpan ke perangkat.');
+    } catch (error) {
+      if (wasmFileRef.current !== pending) return;
+      if (error?.name === 'AbortError') {
+        notify('Penyimpanan dibatalkan. File tetap siap disimpan.');
+        return;
+      }
+      if (['SecurityError', 'NotAllowedError'].includes(error?.name)) {
+        // Some embedded previews block the picker. Defer the Blob until this
+        // fallback is actually needed instead of copying every WASM result.
+        revokeObjectUrls();
+        const objectUrl = URL.createObjectURL(new Blob([pending.data], { type: pending.mimeType }));
+        objectUrlsRef.current.push(objectUrl);
+        wasmFileRef.current = null;
+        setResult((current) => current ? {
+          ...current,
+          files: current.files.map((item) => item.primary && item.name === file.name
+            ? { ...item, directSave: false, url: objectUrl }
+            : item),
+        } : current);
+        setError({
+          title: 'Penyimpanan langsung diblokir',
+          message: 'Gunakan tombol Simpan file pada kartu hasil untuk mengunduh melalui browser.',
+        });
+        return;
+      }
+      setError({
+        title: 'File belum disimpan',
+        message: `${errorMessage(error)} Pilih lokasi lain dan coba lagi, atau gunakan mode Lokal Python.`,
+      });
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function downloadMedia() {
-    if (busy || !info) return;
+    if (busy || saving || !info) return;
     let parsedUrl;
     try {
       parsedUrl = parseHttpUrl(info.webpage_url || url);
@@ -444,6 +601,23 @@ function App() {
     } catch (error) {
       setError({ title: 'Periksa tautan', message: errorMessage(error) });
       return;
+    }
+
+    let useLocalFallback = false;
+    if (isWasm) {
+      const estimatedSize = estimateWasmSize(info, kind, quality);
+      if (estimatedSize && estimatedSize > WASM_MEMORY_LIMIT) {
+        if (!STATIC_MODE && health.ok) {
+          useLocalFallback = true;
+          notify('File besar terdeteksi. Menggunakan Lokal Python untuk menghindari kelebihan memori.');
+        } else {
+          setError({
+            title: 'File terlalu besar untuk WebAssembly',
+            message: `Perkiraan ukuran ${formatBytes(estimatedSize)} dapat menghabiskan memori browser dan menyebabkan hang. Pilih kualitas/format yang lebih kecil. ${STATIC_MODE ? 'Untuk fallback Python, jalankan YT HUB melalui server lokal.' : 'Server Python lokal belum siap; tunggu status engine atau ubah mode di Pengaturan.'}`,
+          });
+          return;
+        }
+      }
     }
 
     const run = ++runRef.current;
@@ -455,15 +629,29 @@ function App() {
     resetOutput();
 
     try {
-      if (isWasm) await downloadWasm(parsedUrl, run);
+      if (isWasm && !useLocalFallback) await downloadWasm(parsedUrl, run);
       else await downloadLocal(parsedUrl, run, controller);
     } catch (error) {
       if (run !== runRef.current || error.name === 'AbortError') return;
+      if (error.code === 'WASM_MEMORY_LIMIT' && !useLocalFallback && !STATIC_MODE && health.ok) {
+        notify('Batas memori WASM tercapai. Mengalihkan unduhan ke Lokal Python…');
+        try {
+          setStage('download');
+          await downloadLocal(parsedUrl, run, controller);
+        } catch (localError) {
+          setError({ title: 'Unduhan tidak selesai', message: errorMessage(localError) });
+          setStage('idle');
+        }
+        return;
+      }
       let message = errorMessage(error);
-      if (isWasm && /cors|fetch|proxy|network/i.test(message)) {
+      if (isWasm && !useLocalFallback && /cors|fetch|proxy|network/i.test(message)) {
         message += ' Situs tujuan mungkin memblokir permintaan lintas-origin. Coba atur CORS proxy milikmu di Pengaturan.';
       }
-      setError({ title: 'Unduhan tidak selesai', message });
+      setError({
+        title: error.code === 'WASM_MEMORY_LIMIT' ? 'Batas memori WebAssembly tercapai' : 'Unduhan tidak selesai',
+        message,
+      });
       setStage('idle');
     } finally {
       if (run === runRef.current) {
@@ -622,7 +810,7 @@ function App() {
                     <form onSubmit={fetchInfo}>
                       <div className="url-form">
                         <div className="url-input-wrap"><Link2 size={19} /><input value={url} onChange={(event) => changeUrl(event.target.value)} placeholder="https://youtube.com/watch?v=…" aria-label="URL video" type="url" required />{url && <button type="button" className="input-clear" onClick={() => changeUrl('')} aria-label="Hapus URL"><X size={16} /></button>}</div>
-                        <button className="primary-button fetch-button" type="submit" disabled={busy || !url.trim()}>{busy && operation === 'info' ? <LoaderCircle className="spin" size={18} /> : <ArrowRight size={18} />}<span>{busy && operation === 'info' ? 'Memproses…' : 'Ambil info'}</span></button>
+                        <button className="primary-button fetch-button" type="submit" disabled={busy || saving || !url.trim()}>{busy && operation === 'info' ? <LoaderCircle className="spin" size={18} /> : <ArrowRight size={18} />}<span>{busy && operation === 'info' ? 'Memproses…' : 'Ambil info'}</span></button>
                       </div>
                     </form>
                     <div className="input-help"><span><Lock size={13} /> Tautan hanya digunakan untuk ekstraksi</span><span className="help-hint">{STATIC_MODE ? 'Static mode · CORS proxy mungkin diperlukan' : 'YouTube · TikTok · Instagram · lainnya'}</span></div>
@@ -640,7 +828,7 @@ function App() {
                         <div className="format-tabs" role="tablist" aria-label="Jenis media"><button className={kind === 'video' ? 'format-tab active' : 'format-tab'} onClick={() => { setKind('video'); setQuality('best'); }} role="tab" aria-selected={kind === 'video'}><FileVideo size={17} /> Video</button><button className={kind === 'audio' ? 'format-tab active' : 'format-tab'} onClick={() => { setKind('audio'); setQuality('best'); }} role="tab" aria-selected={kind === 'audio'}><FileAudio size={17} /> Audio</button></div>
                         <div className="format-controls">
                           {kind === 'video' ? <label className="select-label"><span>Kualitas</span><select value={quality} onChange={(event) => setQuality(event.target.value)}>{qualities.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label> : <label className="select-label"><span>Format audio</span><select value={audioFormat} onChange={(event) => setAudioFormat(event.target.value)}><option value="m4a">M4A · original quality</option><option value="mp3">MP3 · 192 kbps</option></select></label>}
-                          <button className="download-button" onClick={downloadMedia} disabled={busy}><Download size={18} /><span>{kind === 'video' ? 'Download video' : 'Download audio'}</span><ArrowRight size={17} /></button>
+                          <button className="download-button" onClick={downloadMedia} disabled={busy || saving}><Download size={18} /><span>{kind === 'video' ? 'Download video' : 'Download audio'}</span><ArrowRight size={17} /></button>
                         </div>
                       </div>
                     </section>
@@ -655,7 +843,7 @@ function App() {
                   )}
 
                   {result && primaryFile && (
-                    <section className="result-card"><div className="result-icon"><Check size={24} /></div><div className="result-copy"><span className="success-kicker">DOWNLOAD COMPLETE</span><h3>{primaryFile.name}</h3><p>{formatBytes(primaryFile.size)} · {result.mode === 'wasm' ? 'Browser WebAssembly' : 'Lokal Python'}</p></div><a className="primary-button save-button" href={primaryFile.url} download={primaryFile.name}><Download size={17} /> Simpan file</a></section>
+                    <section className="result-card"><div className="result-icon"><Check size={24} /></div><div className="result-copy"><span className="success-kicker">DOWNLOAD COMPLETE</span><h3>{primaryFile.name}</h3><p>{formatBytes(primaryFile.size)} · {result.mode === 'wasm' ? 'Browser WebAssembly' : 'Lokal Python'}</p></div>{primaryFile.directSave ? <button type="button" className="primary-button save-button" onClick={saveWasmFile} disabled={saving || primaryFile.saved}>{saving ? <LoaderCircle className="spin" size={17} /> : primaryFile.saved ? <Check size={17} /> : <Download size={17} />}{saving ? 'Menyimpan…' : primaryFile.saved ? 'File tersimpan' : 'Simpan file'}</button> : <a className="primary-button save-button" href={primaryFile.url} download={primaryFile.name}><Download size={17} /> Simpan file</a>}</section>
                   )}
 
                   {logs.length > 0 && <details className="log-panel" id="yt-dlp-log"><summary><span>Log yt-dlp <span className="log-count">{logs.length}</span></span><span>Lihat detail <ChevronRight size={14} /></span></summary><div className="log-toolbar"><button onClick={copyLogs}>Salin log</button></div><pre>{logs.map((entry) => entry.line).join('\n')}</pre></details>}
